@@ -69,6 +69,41 @@ api.MapPut("/rooms/{id:int}", async (int id, Room r, DormContext db) =>
 
 api.MapDelete("/rooms/{id:int}", (int id, DormContext db) => Delete<Room>(db, id, "This room has lease records and can't be deleted."));
 
+// ---------- TENANTS ----------
+api.MapGet("/tenants", async (DormContext db) =>
+{
+    var tenants = await db.Tenants.OrderBy(t => t.FullName).ToListAsync();
+    var active = await db.Leases.Where(l => l.ContractStatus == ContractStatus.Active)
+        .Select(l => new { l.TenantId, Room = l.Room!.RoomNumber }).ToListAsync();
+    return tenants.Select(t => new
+    {
+        t.TenantId, t.FullName, t.PhoneNumber, t.EmergencyName, t.EmergencyPhone,
+        activeRoom = active.FirstOrDefault(a => a.TenantId == t.TenantId)?.Room
+    });
+});
+
+api.MapPost("/tenants", async (Tenant t, DormContext db) =>
+{
+    if (CheckTenant(t) is { } err) return Results.BadRequest(new { error = err });
+    t.TenantId = 0;
+    db.Tenants.Add(t);
+    return await Save(db, "Could not save tenant.");
+});
+
+api.MapPut("/tenants/{id:int}", async (int id, Tenant t, DormContext db) =>
+{
+    var tenant = await db.Tenants.FindAsync(id);
+    if (tenant is null) return Results.NotFound();
+    if (CheckTenant(t) is { } err) return Results.BadRequest(new { error = err });
+    tenant.FullName = t.FullName.Trim();
+    tenant.PhoneNumber = t.PhoneNumber.Trim();
+    tenant.EmergencyName = t.EmergencyName.Trim();
+    tenant.EmergencyPhone = t.EmergencyPhone.Trim();
+    return await Save(db, "Could not save tenant.");
+});
+
+api.MapDelete("/tenants/{id:int}", (int id, DormContext db) => Delete<Tenant>(db, id, "This tenant has lease records and can't be deleted."));
+
 app.Run();
 
 // ---------- HELPERS ----------
@@ -79,6 +114,11 @@ static string? CheckRoom(Room r)
     if (r.BaseMonthlyRate < 0) return "Rate can't be negative.";
     return null;
 }
+
+static string? CheckTenant(Tenant t) =>
+    string.IsNullOrWhiteSpace(t.FullName) || string.IsNullOrWhiteSpace(t.PhoneNumber)
+    || string.IsNullOrWhiteSpace(t.EmergencyName) || string.IsNullOrWhiteSpace(t.EmergencyPhone)
+        ? "Name, phone, and emergency contact are all required." : null;
 
 static async Task<IResult> Save(DormContext db, string conflictMessage)
 {
