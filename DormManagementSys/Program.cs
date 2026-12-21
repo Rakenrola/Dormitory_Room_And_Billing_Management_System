@@ -24,6 +24,9 @@ using (var scope = app.Services.CreateScope())
     }
 }
 
+app.UseDefaultFiles();   // serves wwwroot/index.html
+app.UseStaticFiles();
+
 var api = app.MapGroup("/api");
 
 // ---------- ROOMS ----------
@@ -216,6 +219,24 @@ api.MapPost("/billing/generate", async (GenerateRequest g, DormContext db) =>
     }
     await db.SaveChangesAsync();
     return Results.Ok(new { created });
+});
+
+// ---------- DASHBOARD ----------
+api.MapGet("/summary", async (DormContext db) =>
+{
+    var today = DateOnly.FromDateTime(DateTime.Today);
+    var rooms = await db.Rooms.ToListAsync();
+    var active = await db.Leases.Where(l => l.ContractStatus == ContractStatus.Active).ToListAsync();
+    var open = (await db.Bills.ToListAsync()).Where(b => b.PaymentStatus != PaymentStatus.Paid).ToList();
+    return new
+    {
+        roomsTotal = rooms.Count,
+        slotsTotal = rooms.Where(r => !r.IsUnderMaintenance).Sum(r => r.Capacity),
+        slotsUsed = active.Sum(l => l.SlotsTaken),
+        activeTenants = active.Count,
+        outstanding = open.Sum(b => b.TotalDue - b.AmountPaid),
+        overdueCount = open.Count(b => b.DueDate < today)
+    };
 });
 
 app.Run();
