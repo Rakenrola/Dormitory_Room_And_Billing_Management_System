@@ -141,6 +141,83 @@ api.MapPut("/leases/{id:int}", async (int id, LeaseContract l, DormContext db) =
 
 api.MapDelete("/leases/{id:int}", (int id, DormContext db) => Delete<LeaseContract>(db, id, "This lease has billing records. Set its status to Terminated or Completed instead of deleting it."));
 
+// ---------- MONTHLY BILLING ----------
+api.MapGet("/billing", async (DormContext db) =>
+{
+    var today = DateOnly.FromDateTime(DateTime.Today);
+    var rows = await db.Bills.OrderByDescending(b => b.BillingMonth).ThenByDescending(b => b.BillId)
+        .Select(b => new
+        {
+            b.BillId, b.ContractId, tenantName = b.Lease!.Tenant!.FullName, roomNumber = b.Lease!.Room!.RoomNumber,
+            b.BillingMonth, b.RentAmount, b.UtilityCharges, b.DueDate, b.AmountPaid, b.LastPaymentDate, b.PaymentStatus
+        }).ToListAsync();
+    return rows.Select(b => new
+    {
+        b.BillId, b.ContractId, b.tenantName, b.roomNumber, b.BillingMonth, b.RentAmount, b.UtilityCharges,
+        b.DueDate, b.AmountPaid, b.LastPaymentDate, b.PaymentStatus,
+        totalDue = b.RentAmount + b.UtilityCharges,
+        balance = b.RentAmount + b.UtilityCharges - b.AmountPaid,
+        isOverdue = b.PaymentStatus != PaymentStatus.Paid && b.DueDate < today   // computed, never stored
+    });
+});
+
+api.MapPost("/billing", async (MonthlyBilling b, DormContext db) =>
+{
+    if (await CheckBill(db, b) is { } err) return Results.BadRequest(new { error = err });
+    b.BillId = 0;
+    Recalc(b);
+    db.Bills.Add(b);
+    return await Save(db, "A bill for this contract and month already exists.");
+});
+
+api.MapPut("/billing/{id:int}", async (int id, MonthlyBilling b, DormContext db) =>
+{
+    var bill = await db.Bills.FindAsync(id);
+    if (bill is null) return Results.NotFound();
+    if (await CheckBill(db, b) is { } err) return Results.BadRequest(new { error = err });
+    bill.ContractId = b.ContractId;
+    bill.BillingMonth = b.BillingMonth;
+    bill.RentAmount = b.RentAmount;
+    bill.UtilityCharges = b.UtilityCharges;
+    bill.DueDate = b.DueDate;
+    bill.AmountPaid = b.AmountPaid;
+    bill.LastPaymentDate = b.LastPaymentDate;
+    Recalc(bill);
+    return await Save(db, "A bill for this contract and month already exists.");
+});
+
+api.MapDelete("/billing/{id:int}", (int id, DormContext db) => Delete<MonthlyBilling>(db, id, "Could not delete this bill."));
+
+// Add a payment to a bill
+api.MapPost("/billing/{id:int}/pay", async (int id, PayRequest p, DormContext db) =>
+{
+    var bill = await db.Bills.FindAsync(id);
+    if (bill is null) return Results.NotFound();
+    if (p.Amount <= 0) return Results.BadRequest(new { error = "Payment must be greater than zero." });
+    bill.AmountPaid += p.Amount;
+    bill.LastPaymentDate = p.Date ?? DateOnly.FromDateTime(DateTime.Today);
+    Recalc(bill);
+    return await Save(db, "Could not record payment.");
+});
+
+// Create bills for every active lease that doesn't have one yet for the chosen month
+api.MapPost("/billing/generate", async (GenerateRequest g, DormContext db) =>
+{
+    var first = new DateOnly(g.Month.Year, g.Month.Month, 1);
+    var last = first.AddMonths(1).AddDays(-1);
+    var leases = await db.Leases.Where(l => l.ContractStatus == ContractStatus.Active
+        && l.StartDate <= last && (l.EndDate == null || l.EndDate >= first)).ToListAsync();
+    var billed = (await db.Bills.Where(b => b.BillingMonth == first).Select(b => b.ContractId).ToListAsync()).ToHashSet();
+    var created = 0;
+    foreach (var l in leases.Where(l => !billed.Contains(l.ContractId)))
+    {
+        db.Bills.Add(new MonthlyBilling { ContractId = l.ContractId, BillingMonth = first, RentAmount = l.AgreedMonthlyRent, DueDate = first.AddDays(4) });
+        created++;
+    }
+    await db.SaveChangesAsync();
+    return Results.Ok(new { created });
+});
+
 app.Run();
 
 // ---------- HELPERS ----------
@@ -177,6 +254,21 @@ static async Task<string?> CheckLease(DormContext db, LeaseContract l, int selfI
     return null;
 }
 
+static async Task<string?> CheckBill(DormContext db, MonthlyBilling b)
+{
+    if (!await db.Leases.AnyAsync(l => l.ContractId == b.ContractId)) return "Choose a lease.";
+    if (b.BillingMonth == default || b.DueDate == default) return "Billing month and due date are required.";
+    if (b.RentAmount < 0 || b.UtilityCharges < 0 || b.AmountPaid < 0) return "Amounts can't be negative.";
+    b.BillingMonth = new DateOnly(b.BillingMonth.Year, b.BillingMonth.Month, 1);   // always store the 1st
+    return null;
+}
+
+static void Recalc(MonthlyBilling b)
+{
+    var total = b.RentAmount + b.UtilityCharges;
+    b.PaymentStatus = b.AmountPaid <= 0 ? PaymentStatus.Unpaid : b.AmountPaid >= total ? PaymentStatus.Paid : PaymentStatus.Partial;
+}
+
 static async Task<IResult> Save(DormContext db, string conflictMessage)
 {
     try { await db.SaveChangesAsync(); return Results.Ok(); }
@@ -191,3 +283,6 @@ static async Task<IResult> Delete<T>(DormContext db, int id, string blockedMessa
     try { await db.SaveChangesAsync(); return Results.NoContent(); }
     catch (DbUpdateException) { return Results.Conflict(new { error = blockedMessage }); }
 }
+
+record PayRequest(decimal Amount, DateOnly? Date);
+record GenerateRequest(DateOnly Month);
