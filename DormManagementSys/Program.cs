@@ -104,6 +104,43 @@ api.MapPut("/tenants/{id:int}", async (int id, Tenant t, DormContext db) =>
 
 api.MapDelete("/tenants/{id:int}", (int id, DormContext db) => Delete<Tenant>(db, id, "This tenant has lease records and can't be deleted."));
 
+// ---------- LEASE CONTRACTS ----------
+api.MapGet("/leases", async (DormContext db) => await db.Leases
+    .OrderByDescending(l => l.ContractId)
+    .Select(l => new
+    {
+        l.ContractId, l.TenantId, l.RoomId, tenantName = l.Tenant!.FullName, roomNumber = l.Room!.RoomNumber,
+        l.SlotsTaken, l.StartDate, l.EndDate, l.AgreedMonthlyRent, l.SecurityDeposit, l.DepositRefunded, l.ContractStatus
+    }).ToListAsync());
+
+api.MapPost("/leases", async (LeaseContract l, DormContext db) =>
+{
+    if (await CheckLease(db, l, 0) is { } err) return Results.BadRequest(new { error = err });
+    l.ContractId = 0;
+    l.ActiveTenantId = null;
+    db.Leases.Add(l);
+    return await Save(db, "This tenant already has an active lease.");
+});
+
+api.MapPut("/leases/{id:int}", async (int id, LeaseContract l, DormContext db) =>
+{
+    var lease = await db.Leases.FindAsync(id);
+    if (lease is null) return Results.NotFound();
+    if (await CheckLease(db, l, id) is { } err) return Results.BadRequest(new { error = err });
+    lease.TenantId = l.TenantId;
+    lease.RoomId = l.RoomId;
+    lease.SlotsTaken = l.SlotsTaken;
+    lease.StartDate = l.StartDate;
+    lease.EndDate = l.EndDate;
+    lease.AgreedMonthlyRent = l.AgreedMonthlyRent;
+    lease.SecurityDeposit = l.SecurityDeposit;
+    lease.DepositRefunded = l.DepositRefunded;
+    lease.ContractStatus = l.ContractStatus;
+    return await Save(db, "This tenant already has an active lease.");
+});
+
+api.MapDelete("/leases/{id:int}", (int id, DormContext db) => Delete<LeaseContract>(db, id, "This lease has billing records. Set its status to Terminated or Completed instead of deleting it."));
+
 app.Run();
 
 // ---------- HELPERS ----------
@@ -119,6 +156,26 @@ static string? CheckTenant(Tenant t) =>
     string.IsNullOrWhiteSpace(t.FullName) || string.IsNullOrWhiteSpace(t.PhoneNumber)
     || string.IsNullOrWhiteSpace(t.EmergencyName) || string.IsNullOrWhiteSpace(t.EmergencyPhone)
         ? "Name, phone, and emergency contact are all required." : null;
+
+static async Task<string?> CheckLease(DormContext db, LeaseContract l, int selfId)
+{
+    var room = await db.Rooms.FindAsync(l.RoomId);
+    if (room is null) return "Choose a room.";
+    if (!await db.Tenants.AnyAsync(t => t.TenantId == l.TenantId)) return "Choose a tenant.";
+    if (l.SlotsTaken < 1 || l.SlotsTaken > room.Capacity) return $"Slots taken must be between 1 and {room.Capacity}.";
+    if (l.EndDate is { } end && end < l.StartDate) return "End date can't be before the start date.";
+    if (l.AgreedMonthlyRent < 0 || l.SecurityDeposit < 0) return "Amounts can't be negative.";
+    if (l.DepositRefunded > l.SecurityDeposit) return "Refund can't be more than the deposit.";
+    if (l.ContractStatus != ContractStatus.Active) return null;
+
+    if (room.IsUnderMaintenance) return "This room is under maintenance.";
+    if (await db.Leases.AnyAsync(x => x.TenantId == l.TenantId && x.ContractStatus == ContractStatus.Active && x.ContractId != selfId))
+        return "This tenant already has an active lease.";
+    var used = await db.Leases.Where(x => x.RoomId == l.RoomId && x.ContractStatus == ContractStatus.Active && x.ContractId != selfId)
+        .SumAsync(x => x.SlotsTaken);
+    if (used + l.SlotsTaken > room.Capacity) return $"Not enough space: only {room.Capacity - used} slot(s) free in room {room.RoomNumber}.";
+    return null;
+}
 
 static async Task<IResult> Save(DormContext db, string conflictMessage)
 {
